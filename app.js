@@ -2394,7 +2394,7 @@ function renderFinCharts(byMonth, curKey){
       .catch(e => console.error('Chart.js', e));
     return;
   }
-  const gold='#d4af37', goldSoft='#e8c468', ok='#34d399', bad='#f87171', muted='#a1a1aa', text='#f5f5f4', line='#2a2a30';
+  const gold='#f5c518', goldSoft='#ffd75e', ok='#1ee6a0', bad='#ff6b6b', muted='#d4d4dc', text='#ffffff', line='#4a4a57';
 
   const labels = finMonths.map(m => m.label);
   const ingresos = finMonths.map(m => byMonth[m.key].ingreso);
@@ -2413,7 +2413,7 @@ function renderFinCharts(byMonth, curKey){
   });
 
   const { labels: catLabels, data: catData, hasData } = categoriasDelMes(curKey);
-  const palette = [gold, goldSoft, ok, bad, muted, '#9c7d1e', '#3b82f6'];
+  const palette = [gold, goldSoft, ok, bad, muted, '#d19c00', '#3b82f6'];
 
   if (finCharts.pastel){ finCharts.pastel.destroy(); finCharts.pastel = null; }
   $('#chartPastel').classList.toggle('hidden', !hasData);
@@ -2436,7 +2436,7 @@ function renderFinCharts(byMonth, curKey){
   finCharts.linea = new Chart($('#chartLinea'), {
     type:'line',
     data:{ labels, datasets:[{
-      label:'Saldo en caja', data:saldos, borderColor:gold, backgroundColor:'rgba(212,175,55,.15)',
+      label:'Saldo en caja', data:saldos, borderColor:gold, backgroundColor:'rgba(245,197,24,.15)',
       fill:true, tension:.35, pointBackgroundColor:gold,
     }]},
     options:{ responsive:true, plugins:{ legend:{ display:false } },
@@ -3568,7 +3568,7 @@ function votRenderActual(){
     h += `<div class="vadmin"><div class="section-title" style="margin-top:0">Quién ha votado</div>`;
     h += `<p class="vnote" style="margin:0 0 10px 2px">Para proteger el voto secreto, los nombres se revelan de 5 en 5. Los últimos aparecen cuando se acumulan 5 votos más.</p>`;
     h += `<button class="btn-ghost" id="vVerNominal" style="width:100%">Ver quién ha votado</button><div id="votNominal"></div>`;
-    if (puedeGestionar) h += `<button class="btn-ghost" id="vCerrar" style="width:100%;margin-top:14px;color:var(--bad);border-color:rgba(248,113,113,.4)">Cerrar votación</button>`;
+    if (puedeGestionar) h += `<button class="btn-ghost" id="vCerrar" style="width:100%;margin-top:14px;color:var(--bad);border-color:rgba(255,107,107,.4)">Cerrar votación</button>`;
     h += `</div>`;
   }
 
@@ -3758,7 +3758,7 @@ $('#votCerrarOverlay')?.addEventListener('click', e => { if (e.target.id==='votC
    — carrera que se pierde casi siempre, dejando el campo vacío. Este literal nunca fallará.
    Si el service worker activo responde con una versión DISTINTA (ver mostrarVersionSW más
    abajo), la reemplaza — eso solo pasa si ESTE dispositivo aún no terminó de actualizar. */
-const APP_VERSION = 'v40';
+const APP_VERSION = 'v45';
 /* Se pinta en todos los .app-version: al final de Puertas (todos) y en Gestión (staff). */
 function pintarVersion(v){
   document.querySelectorAll('.app-version').forEach(el => el.textContent = 'Versión ' + v);
