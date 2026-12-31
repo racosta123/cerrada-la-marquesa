@@ -3992,6 +3992,44 @@ async function conTx(env, fn, tries = 4) {
   throw httpErr(409, 'Conflicto de concurrencia, reintenta');
 }
 
+/* Guardado de Votaciones SIN candados. Muchas casas escriben los mismos documentos a la vez y las
+   transacciones se bloquean entre sí (con 30 votos juntos casi ninguno entraba). Aquí se lee, y todo se
+   guarda junto SOLO si nadie cambió esos documentos desde la lectura (precondición updateTime); si
+   alguien se adelantó no se guarda nada y se reintenta con esperas cortas y al azar. Lo leído llega en
+   UNA petición (Cloudflare limita las peticiones por llamada). fn(docs, dudoso) se vuelve a evaluar con
+   datos frescos en cada intento; dudoso = un commit anterior pudo guardarse sin que llegara respuesta. */
+const VOT_INTENTOS = 15;
+const esperaVot = i => new Promise(r => setTimeout(r, Math.random() * Math.min(3000, 100 * 2 ** i)));
+const sinCambios = doc => doc ? { updateTime: doc.updateTime } : { exists: false };
+async function votLeer(env, at, rutas) {
+  const r = await fetch(`${fsBase(env)}:batchGet`, {
+    method: 'POST', headers: { Authorization: 'Bearer ' + at, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ documents: rutas.map(p => docName(env, p)) }),
+  });
+  if (!r.ok) throw new Error('batchGet ' + r.status);
+  const porNombre = new Map((await r.json()).filter(f => f.found).map(f => [f.found.name, f.found]));   // no vienen en orden
+  return rutas.map(p => porNombre.get(docName(env, p)) || null);
+}
+async function votGuardarSeguro(env, at, rutas, fn) {
+  let dudoso = false;
+  for (let i = 0; i < VOT_INTENTOS; i++) {
+    if (i) await esperaVot(i - 1);
+    let docs;
+    try { docs = await votLeer(env, at, rutas); } catch { continue; }
+    const out = fn(docs, dudoso);   // un rechazo de negocio (cerrada, congelada) sale sin reintentar
+    if (!out.writes.length) return out.value;
+    try {
+      const r = await fetch(`${fsBase(env)}:commit`, {
+        method: 'POST', headers: { Authorization: 'Bearer ' + at, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ writes: out.writes }),
+      });
+      if (r.ok) return out.value;
+      if (r.status >= 500) dudoso = true;   // 4xx = seguro que no se guardó
+    } catch { dudoso = true; }
+  }
+  throw Object.assign(new Error('sin lugar tras ' + VOT_INTENTOS + ' intentos'), { dudoso });
+}
+
 // # de casas (jefes) activas del padrón, sin casas de prueba — mismo criterio que /personas/listar.
 async function contarCasasActivas(env, at) {
   const all = await personasList(env, at);
@@ -4015,15 +4053,19 @@ async function borrarPrivado(env, at, votacionId, soloVotos) {
 // solo la vería quien tenga la SA, y esta ventana la cierra el borrado. cerrar() borra el resto.
 async function reconciliarFreeze(env, at, vot) {
   if (vot && vot.estado === 'abierta' && vot.congelaAt && Date.now() >= Date.parse(vot.congelaAt)) {
-    // En transacción: si entretanto se cerró, no se toca (escribir 'congelada' a ciegas la reabriría).
-    // Si choca con otra petición no se insiste: la siguiente llamada lo vuelve a intentar.
-    const estado = await conTx(env, async (atx, tx) => {
-      const actual = (await txGet(env, atx, `votaciones/${vot.id}`, tx))?.fields?.estado?.stringValue;
-      if (actual !== 'abierta') return { value: actual };
-      return { value: 'congelada', writes: [{ update: { name: docName(env, `votaciones/${vot.id}`), fields: { estado: { stringValue: 'congelada' } } }, updateMask: { fieldPaths: ['estado'] } }] };
-    }).catch(() => null);
-    if (estado === 'congelada') await borrarPrivado(env, at, vot.id, /* soloVotos */ true);
-    if (estado) vot.estado = estado;
+    // Solo se escribe si nadie cambió la votación desde que se leyó: escribir 'congelada' a ciegas
+    // reabriría una recién cerrada. Si varios votos la mueven a la vez, la siguiente llamada lo reintenta.
+    for (let i = 0; i < 3; i++) {
+      const doc = await getDoc(env, at, `votaciones/${vot.id}`);
+      const estado = doc?.fields?.estado?.stringValue;
+      if (estado !== 'abierta') { vot.estado = estado || vot.estado; break; }
+      const r = await fetch(`${fsBase(env)}:commit`, {
+        method: 'POST', headers: { Authorization: 'Bearer ' + at, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ writes: [{ update: { name: docName(env, `votaciones/${vot.id}`), fields: { estado: { stringValue: 'congelada' } } }, updateMask: { fieldPaths: ['estado'] }, currentDocument: sinCambios(doc) }] }),
+      });
+      if (r.ok) { vot.estado = 'congelada'; break; }
+    }
+    if (vot.estado === 'congelada') await borrarPrivado(env, at, vot.id, /* soloVotos */ true);
   }
   return vot;
 }
@@ -4103,12 +4145,11 @@ async function cerrarVotacion(req, env) {
   // publicó) y en el MISMO commit borramos TODO _privado, para que el acta jamás conserve
   // la liga votante->opción. Snapshot del AGREGADO (tally), nunca de voto__*.
   const privados = await firestoreList(env, `votaciones/${votacionId}/_privado`).catch(() => []);
-  // El estado y el tally se leen DENTRO de la transacción: un voto simultáneo queda antes (y se
-  // cuenta aquí) o después (y votar() lo rechaza al ver 'cerrada'). Nunca a medias.
-  const { tally, participaron } = await conTx(env, async (atx, tx) => {
-    const votDoc = await txGet(env, atx, `votaciones/${votacionId}`, tx);
+  // El acta se guarda solo si la votación y el tally siguen como se leyeron: un voto simultáneo queda
+  // antes (y se cuenta aquí) o después (y votar() lo rechaza al ver 'cerrada'). Nunca a medias.
+  const rutaTally = `votaciones/${votacionId}/_privado/tally`;
+  const { tally, participaron } = await votGuardarSeguro(env, at, [`votaciones/${votacionId}`, rutaTally], ([votDoc, tallyDoc]) => {
     if (votDoc?.fields?.estado?.stringValue === 'cerrada') throw httpErr(409, 'La votación ya está cerrada');
-    const tallyDoc = await txGet(env, atx, `votaciones/${votacionId}/_privado/tally`, tx);
     const tally = {};
     const tf = tallyDoc?.fields?.conteo?.mapValue?.fields;
     if (tf) for (const [k, v] of Object.entries(tf)) tally[k] = +(v.integerValue || 0);
@@ -4118,11 +4159,13 @@ async function cerrarVotacion(req, env) {
           conteo: mapaInts(tally),
           cerradaAt: { timestampValue: new Date().toISOString() },
           cerradaPor: { stringValue: user.uid },
-        } }, updateMask: { fieldPaths: ['estado', 'activa', 'conteo', 'cerradaAt', 'cerradaPor'] } },
+        } }, updateMask: { fieldPaths: ['estado', 'activa', 'conteo', 'cerradaAt', 'cerradaPor'] }, currentDocument: sinCambios(votDoc) },
       { update: { name: docName(env, 'control/votaciones'), fields: { activaId: { nullValue: null } } }, updateMask: { fieldPaths: ['activaId'] } },
-      ...privados.map(d => ({ delete: docName(env, `votaciones/${votacionId}/_privado/${d.name.split('/').pop()}`) })),
+      // el tally se borra aparte y con su candado: un cambio de voto puede mover solo el tally
+      ...(tallyDoc ? [{ delete: docName(env, rutaTally), currentDocument: sinCambios(tallyDoc) }] : []),
+      ...privados.filter(d => !d.name.endsWith('/tally')).map(d => ({ delete: docName(env, `votaciones/${votacionId}/_privado/${d.name.split('/').pop()}`) })),
     ] };
-  }, 8);   // más intentos que un voto: con votos entrando a la vez, el cierre no debe rendirse pronto
+  }).catch(e => { if (e.status) throw e; throw httpErr(503, 'La votación NO se cerró, intenta de nuevo'); });
 
   // Defensa: ya cerrada, votar() rechaza nuevos votos, así que no aparecen más ligas. Si una se
   // coló entre el list y el commit, su voto__* no estaba en la lista borrada -> se limpia aquí,
@@ -4168,9 +4211,21 @@ async function participantesVotacion(req, env) {
 }
 
 const VOTO_TARDE = 'La votación ya se cerró: este envío no se guardó (si ya habías votado, cuenta tu voto anterior)';
+const VOTO_NO = 'Tu voto NO se registró, intenta de nuevo';
+// Solo si la base no contestó y ya no se puede comprobar: no se afirma ni una cosa ni la otra.
+const VOTO_DUDA = 'No pudimos confirmar si tu voto quedó registrado. Revisa la pantalla antes de volver a intentar';
 
 /* ---- POST /votaciones/votar — SOLO el jefe con casa (emitir o cambiar) ---- */
 async function votarVotacion(req, env) {
+  // Cualquier falla que no sea un rechazo con motivo (< 500) = no se guardó nada: se dice tal cual.
+  try { return await emitirVoto(req, env); }
+  catch (e) {
+    if (e.status && e.status < 500) throw e;
+    console.error('[votar] no registrado:', e.message);
+    throw httpErr(503, VOTO_NO);
+  }
+}
+async function emitirVoto(req, env) {
   const user = await requireAuth(req, env);
   const perfil = await getPerfil(env, user.uid);
   if (!esJefePerfil(perfil)) throw httpErr(403, 'Solo el jefe de una casa puede votar');
@@ -4193,17 +4248,30 @@ async function votarVotacion(req, env) {
   if (!vot) throw httpErr(409, 'No hay una votación activa');
   vot = await reconciliarFreeze(env, at, vot);   // congela + borra liga si ya pasó congelaAt
 
-  const ahora = Date.now();
-  if (vot.estado === 'cerrada' || ahora >= Date.parse(vot.cierraAt)) throw httpErr(409, VOTO_TARDE);
   if (!vot.opciones.some(o => o.id === opcion)) throw httpErr(400, 'Opción inválida');
-  const congelado = ahora >= Date.parse(vot.congelaAt);
 
-  const value = await conTx(env, async (atx, tx) => {
-    const part = await txGet(env, atx, `votaciones/${activaId}/participacion/${casaKey}`, tx);
-    const votDoc = await txGet(env, atx, `votaciones/${activaId}`, tx);
-    // Se revisa aquí, dentro de la transacción: el cierre pudo ocurrir después de la revisión de arriba.
-    if (votDoc?.fields?.estado?.stringValue === 'cerrada') throw httpErr(409, VOTO_TARDE);
-    const tallyDoc = await txGet(env, atx, `votaciones/${activaId}/_privado/tally`, tx);
+  const base = `votaciones/${activaId}`;
+  const rutaPart = `${base}/participacion/${casaKey}`, rutaVoto = `${base}/_privado/voto__${casaKey}`;
+  const rutaTally = `${base}/_privado/tally`;
+  const exito = congelado => ({ yaVotaste: true, miOpcionActual: opcion, puedeCambiar: !congelado });
+  let yaHabiaVotado;   // lo que se vio en el primer intento, antes de escribir nada
+
+  // Todo se decide con lo leído y la hora de CADA intento: el cierre o el congelamiento pueden llegar
+  // mientras se reintenta.
+  const decidir = ([part, votDoc, tallyDoc, votoPrev], dudoso) => {
+    if (yaHabiaVotado === undefined) yaHabiaVotado = !!part;
+    const ahora = Date.now();
+    const cerrada = votDoc?.fields?.estado?.stringValue === 'cerrada' || ahora >= Date.parse(vot.cierraAt)
+      || ahora >= Date.parse(votDoc?.fields?.cierraAt?.timestampValue);
+    const congelado = ahora >= Date.parse(vot.congelaAt);
+    const prev = votoPrev?.fields?.opcionActual?.stringValue;
+    // Un intento anterior quedó sin respuesta: si la casa no aparecía y ahora sí, se guardó.
+    if (dudoso && (cerrada || congelado)) {
+      if (part && (!yaHabiaVotado || prev === opcion)) return { value: exito(true), writes: [] };
+      if (yaHabiaVotado) throw httpErr(409, VOTO_DUDA);
+    }
+    if (cerrada) throw httpErr(409, VOTO_TARDE);
+
     const participaron = +(votDoc?.fields?.participaronCount?.integerValue || 0);
     const umbral = +(votDoc?.fields?.umbralConteo?.integerValue || UMBRAL_MIN);
     const tally = {};
@@ -4216,31 +4284,39 @@ async function votarVotacion(req, env) {
     if (part) {
       // CAMBIO — bloqueado si ya se congeló.
       if (congelado) throw httpErr(409, 'El voto ya está congelado: a 24h del cierre no se puede cambiar');
-      const votoPrev = await txGet(env, atx, `votaciones/${activaId}/_privado/voto__${casaKey}`, tx);
-      const prev = votoPrev?.fields?.opcionActual?.stringValue;
       if (prev && prev !== opcion) {
         tally[prev] = Math.max(0, (tally[prev] || 0) - 1);
         tally[opcion] = (tally[opcion] || 0) + 1;
       }
-      writes.push({ update: { name: docName(env, `votaciones/${activaId}/_privado/voto__${casaKey}`), fields: { opcionActual: { stringValue: opcion } } }, updateMask: { fieldPaths: ['opcionActual'] } });
+      writes.push({ update: { name: docName(env, rutaVoto), fields: { opcionActual: { stringValue: opcion } } }, updateMask: { fieldPaths: ['opcionActual'] } });
     } else {
       // PRIMERA VEZ — el id del doc participacion/{casaKey} es el candado anti-doble-voto.
       nuevoParticiparon = participaron + 1;
       tally[opcion] = (tally[opcion] || 0) + 1;
-      writes.push({ update: { name: docName(env, `votaciones/${activaId}/participacion/${casaKey}`), fields: { orden: { integerValue: String(nuevoParticiparon) }, nombre: { stringValue: perfil.nombre || '' }, casa: { stringValue: casaDisplay } } }, currentDocument: { exists: false } });
+      writes.push({ update: { name: docName(env, rutaPart), fields: { orden: { integerValue: String(nuevoParticiparon) }, nombre: { stringValue: perfil.nombre || '' }, casa: { stringValue: casaDisplay } } }, currentDocument: { exists: false } });
       // liga privada SOLO mientras se pueda cambiar (pre-freeze); post-freeze no se guarda liga alguna.
-      if (!congelado) writes.push({ update: { name: docName(env, `votaciones/${activaId}/_privado/voto__${casaKey}`), fields: { opcionActual: { stringValue: opcion } } } });
+      if (!congelado) writes.push({ update: { name: docName(env, rutaVoto), fields: { opcionActual: { stringValue: opcion } } } });
     }
     // tally interno (Worker-only) siempre al día.
-    writes.push({ update: { name: docName(env, `votaciones/${activaId}/_privado/tally`), fields: { conteo: mapaInts(tally) } }, updateMask: { fieldPaths: ['conteo'] } });
+    writes.push({ update: { name: docName(env, rutaTally), fields: { conteo: mapaInts(tally) } }, updateMask: { fieldPaths: ['conteo'] }, currentDocument: sinCambios(tallyDoc) });
     // doc público: participaronCount + espejo de conteo SOLO si se alcanzó el umbral.
     const votUpdate = { participaronCount: { integerValue: String(nuevoParticiparon) } };
     const mask = ['participaronCount'];
     if (nuevoParticiparon >= umbral) { votUpdate.conteo = mapaInts(tally); mask.push('conteo'); }
-    writes.push({ update: { name: docName(env, `votaciones/${activaId}`), fields: votUpdate }, updateMask: { fieldPaths: mask } });
+    writes.push({ update: { name: docName(env, base), fields: votUpdate }, updateMask: { fieldPaths: mask }, currentDocument: sinCambios(votDoc) });
 
-    return { writes, value: { yaVotaste: true, miOpcionActual: opcion, puedeCambiar: !congelado } };
-  });
+    return { writes, value: exito(congelado) };
+  };
+
+  let value;
+  try {
+    value = await votGuardarSeguro(env, at, [rutaPart, base, rutaTally, rutaVoto], decidir);
+  } catch (e) {
+    if (e.status || !e.dudoso) throw e;
+    // Se agotaron los intentos con alguna respuesta perdida: se comprueba antes de decir que no.
+    if (yaHabiaVotado === false && await getDoc(env, at, rutaPart)) value = exito(Date.now() >= Date.parse(vot.congelaAt));
+    else throw httpErr(409, VOTO_DUDA);
+  }
   return json({ ok: true, ...value });
 }
 

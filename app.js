@@ -3554,6 +3554,7 @@ function votRenderActual(){
         h += `<button class="btn-ghost" id="vCambiar" style="width:100%;margin-top:12px">Cambiar mi voto</button>`;
       }
     } else {
+      h += `<p class="vnote" style="margin:0 0 12px 2px">Al cerrar la votación se muestra la lista completa de quienes votaron.</p>`;
       h += `<div class="vopts">`+v.opciones.map(o=>`<button class="vopt ${votSel===o.id?'sel':''}" data-op="${o.id}"><span class="dot"></span><span class="ot">${votEsc(o.texto)}</span></button>`).join('')+`</div>`;
       if (congelada) h += `<p class="vnote" style="margin:0 0 12px 2px">Puedes votar, pero ya no podrás cambiarlo.</p>`;
       h += `<button class="btn-primary" id="vEnviar"${votSel?'':' disabled'}>Enviar mi voto</button>`;
@@ -3616,7 +3617,8 @@ async function votEnviar(){
   const cambio = votData && votData.yo && votData.yo.yaVotaste;
   const env = $('#vEnviar'); if (env){ env.disabled=true; env.innerHTML='<span class="spinner"></span>'; }
   try {
-    await authedFetch('/votaciones/votar', { opcion: votSel });
+    const r = await authedFetch('/votaciones/votar', { opcion: votSel });
+    if (!r.yaVotaste) throw new Error('No pudimos confirmar si tu voto quedó registrado. Revisa la pantalla antes de volver a intentar');
     toast(cambio ? 'Voto actualizado' : 'Voto registrado', 'ok');
     votChanging=false; votSel=null; await votCargarActual();
   } catch(e){ toast(votErr(e), 'bad'); await votCargarActual(); }

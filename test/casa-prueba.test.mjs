@@ -48,6 +48,7 @@ globalThis.fetch = async (url, opts = {}) => {
   const p = decodeURIComponent(u.pathname);
   if (p.endsWith(':beginTransaction')) return R({ transaction: 'tx' + Math.random() });
   if (p.endsWith(':rollback')) return R({});
+  if (p.endsWith(':batchGet')) return R(JSON.parse(opts.body).documents.map(n => { const f = store.get(pathDeNombre(n)); return f ? { found: docOut(pathDeNombre(n), f) } : { missing: n }; }));
   if (p.endsWith(':commit')) {
     const { writes } = JSON.parse(opts.body);
     for (const w of writes) {

@@ -30,21 +30,29 @@ const idToken = uid => {
 const redReal = globalThis.fetch;
 const quien = new AsyncLocalStorage();
 let pausas = [];
+let latencia = 0;                 // ms extra por petición (simula la distancia real a Firestore)
+let fallar = () => null;          // 'rechazar' = choque (no se guarda) · 'perder' = se guarda pero la respuesta se pierde
+const espera = ms => new Promise(r => setTimeout(r, ms));
 const pausar = (actor, coincide, despues = false) => {
   let llego, soltar;
   const p = { actor, coincide, despues, llegada: new Promise(r => llego = r), suelta: new Promise(r => soltar = r) };
   p.llego = llego; p.soltar = soltar; pausas.push(p); return p;
 };
 globalThis.fetch = async (url, opts = {}) => {
+  const ctx = quien.getStore(); if (ctx) ctx.n++;
   const u = new URL(String(url)); const R = b => new Response(JSON.stringify(b), { status: 200, headers: { 'cache-control': 'max-age=3600' } });
   if (u.hostname === 'oauth2.googleapis.com') return R({ access_token: 'tok' });
   if (u.hostname === 'www.googleapis.com') return R({ k1: CERT });
   if (u.hostname !== 'firestore.googleapis.com') throw new Error('red inesperada: ' + u.hostname);
-  const actor = quien.getStore(), met = opts.method || 'GET', ruta = decodeURIComponent(u.pathname);
+  const actor = ctx?.actor, met = opts.method || 'GET', ruta = decodeURIComponent(u.pathname);
   const i = pausas.findIndex(p => p.actor === actor && p.coincide(met, ruta));
   const p = i >= 0 ? pausas.splice(i, 1)[0] : null;
   if (p && !p.despues) { p.llego(); await p.suelta; }
+  if (latencia) await espera(latencia * (0.5 + Math.random()));
+  const modo = fallar(actor, met, ruta);
+  if (modo === 'rechazar') return new Response('{}', { status: 409 });
   const r = await alEmulador(u, opts);
+  if (modo === 'perder') return new Response('{}', { status: 503 });
   if (p && p.despues) { p.llego(); await p.suelta; }
   return r;
 };
@@ -62,10 +70,10 @@ async function alEmulador(u, opts) {
 }
 console.error = () => {};
 const env = { FIREBASE_PROJECT: PROJ, SA_EMAIL: 'sa@test', SA_PRIVATE_KEY: KEY8, ALLOWED_ORIGIN: 'https://x' };
-const call = (ruta, uid, body = {}, actor) => quien.run(actor, async () => {
+const call = (ruta, uid, body = {}, actor) => { const ctx = { actor, n: 0 }; return quien.run(ctx, async () => {
   const r = await worker.fetch(new Request('https://w' + ruta, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + idToken(uid) }, body: JSON.stringify(body) }), env);
-  return { status: r.status, body: await r.json().catch(() => ({})) };
-});
+  return { status: r.status, body: await r.json().catch(() => ({})), peticiones: ctx.n };
+}); };
 
 // ---------- datos de prueba ----------
 const raiz = `http://${EMU}/v1/projects/${PROJ}/databases/(default)/documents`;
@@ -80,9 +88,9 @@ const val = f => 'integerValue' in f ? +f.integerValue : 'mapValue' in f ? Objec
 const obj = d => Object.fromEntries(Object.entries(d.fields || {}).map(([k, v]) => [k, val(v)]));
 const leer = async path => obj(await (await redReal(`${raiz}/${path}`, { headers: dueño })).json());
 const listar = async col => ((await (await redReal(`${raiz}/${col}?pageSize=300`, { headers: dueño })).json()).documents || []);
-const VOTANTES = 8;
+const VOTANTES = 30;
 const nueva = async () => {
-  pausas = [];
+  pausas = []; fallar = () => null; latencia = 0;
   await redReal(`http://${EMU}/emulator/v1/projects/${PROJ}/databases/(default)/documents`, { method: 'DELETE' });
   await put('usuarios/uM', { nombre: 'Master de prueba', rol: 'master', estado: 'activo' });
   for (let n = 1; n <= VOTANTES; n++) {
@@ -108,11 +116,22 @@ const acta = async id => {
   return { conteo: v.conteo || {}, casas };
 };
 const RECHAZO = /ya se cerró/;
-const esTx = (m, r) => r.endsWith(':beginTransaction');
+const NO_REGISTRADO = 'Tu voto NO se registró, intenta de nuevo';
+const esTx = (m, r) => r.endsWith(':batchGet') || r.endsWith(':beginTransaction');
+const opcionDe = i => i % 2 ? 'op2' : 'op1';
+const todosALaVez = () => Array.from({ length: VOTANTES }, (_, i) => votar(i + 1, opcionDe(i), 'voto'));
+// lista, total y resultado por opción = exactamente los votos que respondieron "registrado"
+const cuadra = (a, rs, donde) => {
+  const si = rs.map((r, i) => r.status === 200 ? i : null).filter(i => i !== null);
+  assert.deepEqual(a.casas, si.map(i => `Casa ${i + 1}`).sort(), donde + ': la lista no coincide con lo respondido');
+  for (const op of ['op1', 'op2']) assert.equal(a.conteo[op] || 0, si.filter(i => opcionDe(i) === op).length, `${donde}: resultado de ${op}`);
+  return si.length;
+};
 const esCommit = (m, r) => r.endsWith(':commit');
 
 let ok = 0, mal = 0;
 const t = async (n, fn) => {
+  if (process.env.SOLO && !n.includes(process.env.SOLO)) return;
   try { await fn(); ok++; console.log('  ok -', n); }
   catch (e) { mal++; console.log('  FALLA -', n, '\n      ', e.message.split('\n')[0]); }
   finally { pausas.forEach(p => p.soltar()); }
@@ -154,10 +173,18 @@ await t('voto a punto de guardarse cuando se pulsa Cerrar: nunca a medias', asyn
   if (r.status !== 200) assert.match(r.body.error, RECHAZO);
 });
 
+await t('cambio de voto mientras se guarda el cierre: el resultado lo incluye', async () => {
+  const id = await nueva(); assert.equal((await votar(1, 'op1')).status, 200);
+  const p = pausar('cierre', esCommit); const cierre = cerrar(id, 'cierre'); await p.llegada;
+  assert.equal((await votar(1, 'op2')).status, 200); p.soltar();
+  assert.equal((await cierre).status, 200);
+  assert.deepEqual((await acta(id)).conteo, { op1: 0, op2: 1 });
+});
+
 await t('congelamiento atrasado no reabre una votación recién cerrada', async () => {
   const id = await nueva(); assert.equal((await votar(1)).status, 200);
   await put(`votaciones/${id}`, { congelaAt: new Date(Date.now() - 1000) }, true);
-  const p = pausar('voto', (m, r) => m === 'PATCH' || r.endsWith(':beginTransaction')); const voto = votar(2, 'op2', 'voto'); await p.llegada;
+  const p = pausar('voto', esCommit); const voto = votar(2, 'op2', 'voto'); await p.llegada;
   assert.equal((await cerrar(id)).status, 200); p.soltar();
   const r = await voto; assert.equal(r.status, 409, `voto respondió ${r.status}`); assert.match(r.body.error, RECHAZO);
   assert.deepEqual((await acta(id)).casas, ['Casa 1']);
@@ -172,27 +199,76 @@ await t('congelar sigue funcionando: marca congelada, borra la liga y no deja ca
   assert.equal((await votar(2)).status, 200);
 });
 
-await t(`20 rondas de ${VOTANTES} votos al mismo tiempo que el cierre`, async () => {
-  const resumen = { contados: 0, rechazados: 0, reintentosDeCierre: 0 }, mensajes = {};
-  for (let ronda = 0; ronda < 20; ronda++) {
-    const id = await nueva();
-    const espera = ms => new Promise(r => setTimeout(r, ms));
-    const votos = Array.from({ length: VOTANTES }, (_, i) => espera(Math.random() * 300).then(() => votar(i + 1, i % 2 ? 'op2' : 'op1')));
-    const cierre = (async () => {
-      await espera(Math.random() * 300);
-      let c = await cerrar(id);
-      for (let i = 0; i < 5 && c.status !== 200; i++) { resumen.reintentosDeCierre++; c = await cerrar(id); }
-      return c;
-    })();
-    const [c, ...rs] = await Promise.all([cierre, ...votos]);
-    assert.equal(c.status, 200, 'cierre: ' + JSON.stringify(c.body));
-    const a = await acta(id);
-    rs.forEach((r, i) => {
-      assert.equal(a.casas.includes(`Casa ${i + 1}`), r.status === 200, `ronda ${ronda}: Casa ${i + 1} respondió ${r.status} y lista=${a.casas}`);
-      if (r.status === 200) resumen.contados++; else { resumen.rechazados++; const m = `${r.status} ${r.body.error}`; mensajes[m] = (mensajes[m] || 0) + 1; }
-    });
+await t(`${VOTANTES} votos a la vez (5 rondas)`, async () => {
+  const entraron = []; let peticiones = 0, tardo = 0; const mensajes = {};
+  for (let ronda = 1; ronda <= 5; ronda++) {
+    const id = await nueva(); latencia = 40;
+    const t0 = Date.now(); const rs = await Promise.all(todosALaVez()); tardo = Math.max(tardo, Date.now() - t0); latencia = 0;
+    for (const r of rs) { peticiones = Math.max(peticiones, r.peticiones); if (r.status !== 200) mensajes[`${r.status} ${r.body.error}`] = (mensajes[`${r.status} ${r.body.error}`] || 0) + 1; }
+    assert.equal((await cerrar(id)).status, 200);
+    entraron.push(cuadra(await acta(id), rs, 'ronda ' + ronda));
   }
-  console.log('      ', JSON.stringify(resumen), JSON.stringify(mensajes, null, 1));
+  console.log('       entraron sin reintentar:', entraron.join(', '), `de ${VOTANTES} · máximo ${peticiones} peticiones por voto · ${tardo} ms la ronda más lenta`, JSON.stringify(mensajes));
+  Object.keys(mensajes).forEach(m => assert.equal(m, '503 ' + NO_REGISTRADO));
+  assert.ok(peticiones <= 50, `un voto usó ${peticiones} peticiones (Cloudflare gratis permite 50)`);
+});
+
+await t(`${VOTANTES} votos a la vez mientras se cierra (10 rondas)`, async () => {
+  const resumen = { contados: 0, rechazados: 0, cierresFallidos: 0 }, mensajes = {};
+  for (let ronda = 1; ronda <= 10; ronda++) {
+    const id = await nueva(); latencia = 40;
+    const votos = todosALaVez();
+    const cierre = (async () => { await espera(200 + Math.random() * 2500); let c = await cerrar(id, 'cierre'); while (c.status !== 200 && resumen.cierresFallidos++ < 20) c = await cerrar(id, 'cierre'); return c; })();
+    const [c, ...rs] = await Promise.all([cierre, ...votos]); latencia = 0;
+    assert.equal(c.status, 200, 'cierre: ' + JSON.stringify(c.body));
+    const n = cuadra(await acta(id), rs, 'ronda ' + ronda); resumen.contados += n; resumen.rechazados += rs.length - n;
+    for (const r of rs) if (r.status !== 200) mensajes[`${r.status} ${r.body.error}`] = (mensajes[`${r.status} ${r.body.error}`] || 0) + 1;
+  }
+  console.log('      ', JSON.stringify(resumen), JSON.stringify(mensajes));
+  Object.keys(mensajes).forEach(m => assert.ok(m === '503 ' + NO_REGISTRADO || RECHAZO.test(m), m));
+});
+
+await t('la misma casa pulsa varias veces a la vez: cuenta una', async () => {
+  const id = await nueva();
+  const rs = await Promise.all(Array.from({ length: 6 }, () => votar(1, 'op1')));
+  assert.ok(rs.some(r => r.status === 200));
+  assert.equal((await cerrar(id)).status, 200);
+  const a = await acta(id); assert.deepEqual(a.casas, ['Casa 1']); assert.deepEqual(a.conteo, { op1: 1 });
+});
+
+await t('choque en todos los intentos: avisa que NO se registró y no guarda nada', async () => {
+  const id = await nueva(); let intentos = 0;
+  fallar = (actor, m, r) => actor === 'voto' && esCommit(m, r) ? (intentos++, 'rechazar') : null;
+  const r = await votar(1, 'op1', 'voto');
+  assert.equal(r.status, 503, `respondió ${r.status} ${r.body.error}`); assert.equal(r.body.error, NO_REGISTRADO); assert.equal(intentos, 15);
+  assert.ok(r.peticiones <= 50, `${r.peticiones} peticiones`);
+  assert.equal((await listar(`votaciones/${id}/participacion`)).length, 0);
+});
+
+await t('se guarda pero se pierde la respuesta: cuenta una sola vez y lo confirma', async () => {
+  const id = await nueva(); let veces = 0;
+  fallar = (actor, m, r) => actor === 'voto' && esCommit(m, r) && !veces++ ? 'perder' : null;
+  const r = await votar(1, 'op1', 'voto'); assert.equal(r.status, 200, r.body.error);
+  assert.equal((await cerrar(id)).status, 200);
+  assert.deepEqual((await acta(id)).conteo, { op1: 1 });
+});
+
+await t('se guarda, se pierde la respuesta y se cierra antes de reintentar: dice registrado (lo está)', async () => {
+  const id = await nueva(); let veces = 0, p;
+  fallar = (actor, m, r) => { if (actor !== 'voto' || !esCommit(m, r) || veces++) return null; p = pausar('voto', esTx); return 'perder'; };
+  const voto = votar(1, 'op1', 'voto'); while (!p) await espera(20); await p.llegada;
+  assert.equal((await cerrar(id)).status, 200); p.soltar();
+  const r = await voto; assert.equal(r.status, 200, `respondió ${r.status} ${r.body.error}`);
+  assert.deepEqual((await acta(id)).casas, ['Casa 1']);
+});
+
+await t('la hora de cierre pasa mientras se reintenta: no entra', async () => {
+  const id = await nueva(); let veces = 0, p;
+  fallar = (actor, m, r) => { if (actor !== 'voto' || !esCommit(m, r) || veces++) return null; p = pausar('voto', esTx); return 'rechazar'; };
+  const voto = votar(1, 'op1', 'voto'); while (!p) await espera(20); await p.llegada;
+  await put(`votaciones/${id}`, { cierraAt: new Date(Date.now() - 1000) }, true); p.soltar();
+  const r = await voto; assert.equal(r.status, 409, `respondió ${r.status}`); assert.match(r.body.error, RECHAZO);
+  assert.equal((await listar(`votaciones/${id}/participacion`)).length, 0);
 });
 
 console.log(`\n${ok} ok, ${mal} fallas`);
