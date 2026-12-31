@@ -3566,7 +3566,7 @@ function votRenderActual(){
 
   if (staffLee){
     h += `<div class="vadmin"><div class="section-title" style="margin-top:0">Quién ha votado</div>`;
-    h += `<p class="vnote" style="margin:0 0 10px 2px">Para proteger el voto secreto, los nombres se revelan de 5 en 5. Los últimos aparecen cuando se acumulan 5 votos más.</p>`;
+    h += `<p class="vnote" style="margin:0 0 10px 2px">Para proteger el voto secreto, los nombres se revelan de 5 en 5. Los últimos aparecen cuando se acumulan 5 votos más. Al cerrar la votación se muestra la lista completa de quienes votaron.</p>`;
     h += `<button class="btn-ghost" id="vVerNominal" style="width:100%">Ver quién ha votado</button><div id="votNominal"></div>`;
     if (puedeGestionar) h += `<button class="btn-ghost" id="vCerrar" style="width:100%;margin-top:14px;color:var(--bad);border-color:rgba(255,107,107,.4)">Cerrar votación</button>`;
     h += `</div>`;

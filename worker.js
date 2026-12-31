@@ -4015,9 +4015,15 @@ async function borrarPrivado(env, at, votacionId, soloVotos) {
 // solo la vería quien tenga la SA, y esta ventana la cierra el borrado. cerrar() borra el resto.
 async function reconciliarFreeze(env, at, vot) {
   if (vot && vot.estado === 'abierta' && vot.congelaAt && Date.now() >= Date.parse(vot.congelaAt)) {
-    await firestoreUpdate(env, `votaciones/${vot.id}`, { estado: { stringValue: 'congelada' } }, ['estado']);
-    await borrarPrivado(env, at, vot.id, /* soloVotos */ true);
-    vot.estado = 'congelada';
+    // En transacción: si entretanto se cerró, no se toca (escribir 'congelada' a ciegas la reabriría).
+    // Si choca con otra petición no se insiste: la siguiente llamada lo vuelve a intentar.
+    const estado = await conTx(env, async (atx, tx) => {
+      const actual = (await txGet(env, atx, `votaciones/${vot.id}`, tx))?.fields?.estado?.stringValue;
+      if (actual !== 'abierta') return { value: actual };
+      return { value: 'congelada', writes: [{ update: { name: docName(env, `votaciones/${vot.id}`), fields: { estado: { stringValue: 'congelada' } } }, updateMask: { fieldPaths: ['estado'] } }] };
+    }).catch(() => null);
+    if (estado === 'congelada') await borrarPrivado(env, at, vot.id, /* soloVotos */ true);
+    if (estado) vot.estado = estado;
   }
   return vot;
 }
@@ -4097,12 +4103,16 @@ async function cerrarVotacion(req, env) {
   // publicó) y en el MISMO commit borramos TODO _privado, para que el acta jamás conserve
   // la liga votante->opción. Snapshot del AGREGADO (tally), nunca de voto__*.
   const privados = await firestoreList(env, `votaciones/${votacionId}/_privado`).catch(() => []);
-  const tally = {};
-  const tf = privados.find(d => d.name.endsWith('/tally'))?.fields?.conteo?.mapValue?.fields;
-  if (tf) for (const [k, v] of Object.entries(tf)) tally[k] = +(v.integerValue || 0);
-
-  await conTx(env, async () => ({
-    writes: [
+  // El estado y el tally se leen DENTRO de la transacción: un voto simultáneo queda antes (y se
+  // cuenta aquí) o después (y votar() lo rechaza al ver 'cerrada'). Nunca a medias.
+  const { tally, participaron } = await conTx(env, async (atx, tx) => {
+    const votDoc = await txGet(env, atx, `votaciones/${votacionId}`, tx);
+    if (votDoc?.fields?.estado?.stringValue === 'cerrada') throw httpErr(409, 'La votación ya está cerrada');
+    const tallyDoc = await txGet(env, atx, `votaciones/${votacionId}/_privado/tally`, tx);
+    const tally = {};
+    const tf = tallyDoc?.fields?.conteo?.mapValue?.fields;
+    if (tf) for (const [k, v] of Object.entries(tf)) tally[k] = +(v.integerValue || 0);
+    return { value: { tally, participaron: +(votDoc?.fields?.participaronCount?.integerValue || 0) }, writes: [
       { update: { name: docName(env, `votaciones/${votacionId}`), fields: {
           estado: { stringValue: 'cerrada' }, activa: { booleanValue: false },
           conteo: mapaInts(tally),
@@ -4111,8 +4121,8 @@ async function cerrarVotacion(req, env) {
         } }, updateMask: { fieldPaths: ['estado', 'activa', 'conteo', 'cerradaAt', 'cerradaPor'] } },
       { update: { name: docName(env, 'control/votaciones'), fields: { activaId: { nullValue: null } } }, updateMask: { fieldPaths: ['activaId'] } },
       ...privados.map(d => ({ delete: docName(env, `votaciones/${votacionId}/_privado/${d.name.split('/').pop()}`) })),
-    ],
-  }));
+    ] };
+  }, 8);   // más intentos que un voto: con votos entrando a la vez, el cierre no debe rendirse pronto
 
   // Defensa: ya cerrada, votar() rechaza nuevos votos, así que no aparecen más ligas. Si una se
   // coló entre el list y el commit, su voto__* no estaba en la lista borrada -> se limpia aquí,
@@ -4121,7 +4131,7 @@ async function cerrarVotacion(req, env) {
   for (let i = 0; i < 3 && resto.length; i++) { await borrarPrivado(env, at, votacionId, false); resto = await firestoreList(env, `votaciones/${votacionId}/_privado`).catch(() => []); }
   if (resto.length) throw httpErr(500, 'No se pudo limpiar la liga privada al archivar');
 
-  return json({ ok: true, votacionId, conteoFinal: tally, participaronCount: vot.participaronCount || 0 });
+  return json({ ok: true, votacionId, conteoFinal: tally, participaronCount: participaron });
 }
 
 /* ---- POST /votaciones/historial — lista de votaciones CERRADAS (actas). Cualquier residente ----
@@ -4157,6 +4167,8 @@ async function participantesVotacion(req, env) {
   return json({ ok: true, votacionId, titulo: vot.titulo, conteo: vot.conteo || {}, participaronCount: vot.participaronCount || 0, totalCasas: vot.totalCasasSnapshot || 0, nombres });
 }
 
+const VOTO_TARDE = 'La votación ya se cerró: este envío no se guardó (si ya habías votado, cuenta tu voto anterior)';
+
 /* ---- POST /votaciones/votar — SOLO el jefe con casa (emitir o cambiar) ---- */
 async function votarVotacion(req, env) {
   const user = await requireAuth(req, env);
@@ -4176,19 +4188,21 @@ async function votarVotacion(req, env) {
 
   const ctrl = await getDoc(env, at, 'control/votaciones');
   const activaId = ctrl?.fields?.activaId?.stringValue || null;
-  if (!activaId) throw httpErr(409, 'No hay una votación activa');
+  if (!activaId) throw httpErr(409, VOTO_TARDE);
   let vot = parseVotacion(await getDoc(env, at, `votaciones/${activaId}`));
   if (!vot) throw httpErr(409, 'No hay una votación activa');
   vot = await reconciliarFreeze(env, at, vot);   // congela + borra liga si ya pasó congelaAt
 
   const ahora = Date.now();
-  if (vot.estado === 'cerrada' || ahora >= Date.parse(vot.cierraAt)) throw httpErr(409, 'La votación está cerrada');
+  if (vot.estado === 'cerrada' || ahora >= Date.parse(vot.cierraAt)) throw httpErr(409, VOTO_TARDE);
   if (!vot.opciones.some(o => o.id === opcion)) throw httpErr(400, 'Opción inválida');
   const congelado = ahora >= Date.parse(vot.congelaAt);
 
   const value = await conTx(env, async (atx, tx) => {
     const part = await txGet(env, atx, `votaciones/${activaId}/participacion/${casaKey}`, tx);
     const votDoc = await txGet(env, atx, `votaciones/${activaId}`, tx);
+    // Se revisa aquí, dentro de la transacción: el cierre pudo ocurrir después de la revisión de arriba.
+    if (votDoc?.fields?.estado?.stringValue === 'cerrada') throw httpErr(409, VOTO_TARDE);
     const tallyDoc = await txGet(env, atx, `votaciones/${activaId}/_privado/tally`, tx);
     const participaron = +(votDoc?.fields?.participaronCount?.integerValue || 0);
     const umbral = +(votDoc?.fields?.umbralConteo?.integerValue || UMBRAL_MIN);
