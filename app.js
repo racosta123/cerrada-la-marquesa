@@ -3519,7 +3519,7 @@ function votAttachListener(id){
 
 function votRenderActual(){
   const c = $('#votActual');
-  const puedeGestionar = enModoStaff() && ME.rol!=='master';   // cosmético; el Worker revalida
+  const puedeGestionar = enModoStaff();   // cosmético; el Worker revalida
   const staffLee = enModoStaff();                              // ve lista nominal (incluye master)
 
   if (!votData || !votData.activa){
