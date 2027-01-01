@@ -261,6 +261,7 @@ async function validarYEntrar(user, forzarToken){
     ME = { uid:user.uid, ...snap.data() };
     ponerSinConexion(false);
     if (!yaEnPanel) enterApp();
+    else votRevisarAviso();                            // volvió la conexión
   } catch(e){
     if (auth.currentUser !== user) return;
     if (esErrorDeRed(e)){ entrarSinConexion(user); return; }
@@ -3627,50 +3628,78 @@ async function votEnviar(){
   } catch(e){ toast(votErr(e), 'bad'); await votCargarActual(); }
 }
 
-/* ---- Aviso grande: al abrir la app, al jefe cuya casa todavía no vota ----
-   El Worker decide (yo.avisar). Se puede posponer con "Ahora no" para no estorbar a quien viene a
-   abrir una puerta; vuelve a salir la próxima vez que se abra la app. */
+/* ---- Aviso grande: cada vez que se abre la app o se vuelve a ella, al jefe cuya casa no ha votado ----
+   El Worker decide (yo.avisar). Sale en cualquier módulo hasta que la casa vote o cierre la votación.
+   "Ahora no" lo quita solo esa vez, para no estorbar a quien viene a abrir una puerta. Nunca tapa otra
+   ventana: espera a que se cierre. */
 let votAvisoSel = null;
-let votAvisoRevisado = 0;
-function votAvisoCerrar(){ closeSheet('#votAvisoOverlay'); votAvisoSel = null; }
-async function votRevisarAviso(){
-  if (!enPanel || !soyJefe()) return;
-  votAvisoRevisado = Date.now();
-  let r;
-  try { r = await authedFetch('/votaciones/estado', {}); } catch(_){ return; }   // sin red: no hay aviso
-  if (!enPanel || !r.activa || !r.yo || !r.yo.avisar){ votAvisoCerrar(); return; }
-  if (document.querySelector('.overlay.open')) return;   // no encima de otra hoja
-  const v = r.activa;
-  votAvisoSel = null;
+let votAvisoId = null;            // votación ya pintada en el aviso (null = ninguna)
+let votAvisoPidiendo = 0;         // hora de la consulta en curso: eventos juntos = una sola consulta
+let votAvisoTurno = 0;            // cambia al cerrar o enviar: una respuesta vieja ya no abre nada
+let votAvisoEnviando = false;
+let votAvisoPendiente = false;    // le toca salir cuando se cierre la otra ventana
+const votOtraVentana = () => !!document.querySelector('.overlay.open:not(#votAvisoOverlay)');
+function votAvisoCerrar(){
+  votAvisoTurno++; votAvisoPidiendo = 0; votAvisoPendiente = false;
+  votAvisoSel = null; votAvisoId = null;
+  closeSheet('#votAvisoOverlay');
+}
+function votAvisoPintar(v){
+  votAvisoId = v.id; votAvisoSel = null;
   $('#vaTitulo').textContent = v.titulo;
   $('#vaDesc').textContent = v.descripcion || '';
   $('#vaCierre').textContent = 'Cierra ' + votFecha(v.cierraAt);
   $('#vaOpciones').innerHTML = v.opciones.map(o=>`<button class="vopt" data-op="${votEsc(o.id)}"><span class="dot"></span><span class="ot">${votEsc(o.texto)}</span></button>`).join('');
-  $('#vaFijo').classList.toggle('hidden', v.estado!=='congelada');
   $('#vaEnviar').disabled = true; $('#vaEnviar').textContent = 'Enviar mi voto';
+}
+async function votRevisarAviso(){
+  if (!enPanel || !soyJefe() || votAvisoEnviando) return;
+  if (Date.now() - votAvisoPidiendo < 10000) return;   // ya va una (si se quedó colgada, a los 10 s se permite otra)
+  votAvisoPidiendo = Date.now();
+  const turno = ++votAvisoTurno;
+  let r = null;
+  try { r = await authedFetch('/votaciones/estado', {}); } catch(_){}   // sin red: se deja como está
+  if (turno !== votAvisoTurno) return;
+  votAvisoPidiendo = 0;
+  if (!r || !enPanel) return;
+  if (!r.activa || !r.yo || !r.yo.avisar){ votAvisoCerrar(); return; }
+  if (votOtraVentana()){ votAvisoPendiente = true; return; }
+  if (votAvisoId !== r.activa.id) votAvisoPintar(r.activa);   // si ya estaba, no se borra lo elegido
+  $('#vaFijo').classList.toggle('hidden', r.activa.estado!=='congelada');
   openSheet('#votAvisoOverlay');
 }
+/* Vigila las demás ventanas: si una se abre, el aviso se hace a un lado; al cerrarse, regresa. */
+const votVentanas = new MutationObserver(() => {
+  const otra = votOtraVentana();
+  if (otra && !votAvisoEnviando && $('#votAvisoOverlay').classList.contains('open')){
+    votAvisoPendiente = true; closeSheet('#votAvisoOverlay');
+  } else if (!otra && votAvisoPendiente){
+    votAvisoPendiente = false; votRevisarAviso();
+  }
+});
+$$('.overlay').forEach(o => votVentanas.observe(o, { attributes:true, attributeFilter:['class'] }));
 $('#vaOpciones')?.addEventListener('click', e => {
-  const opt = e.target.closest('.vopt'); if (!opt) return;
+  const opt = e.target.closest('.vopt'); if (!opt || votAvisoEnviando) return;
   votAvisoSel = opt.dataset.op;
   $$('#vaOpciones .vopt').forEach(b => b.classList.toggle('sel', b===opt));
   $('#vaEnviar').disabled = false;
 });
 $('#vaEnviar')?.addEventListener('click', async () => {
-  if (!votAvisoSel) return;
+  if (!votAvisoSel || votAvisoEnviando) return;
   const btn = $('#vaEnviar'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
+  votAvisoEnviando = true; votAvisoTurno++; votAvisoPidiendo = 0;
   try {
     const r = await authedFetch('/votaciones/votar', { opcion: votAvisoSel });
     if (!r.yaVotaste) throw new Error('No pudimos confirmar si tu voto quedó registrado. Revisa la pantalla de Votación antes de volver a intentar');
     votAvisoCerrar(); toast('Voto registrado', 'ok');
   } catch(e){ votAvisoCerrar(); toast(votErr(e), 'bad'); }
+  finally { votAvisoEnviando = false; }
   if (!$('#tab-votaciones').classList.contains('hidden')) votCargarActual();
 });
 $('#vaLuego')?.addEventListener('click', votAvisoCerrar);
-document.addEventListener('visibilitychange', () => {
-  // En el celular, volver a la app también es "abrirla".
-  if (document.visibilityState === 'visible' && Date.now() - votAvisoRevisado > 5*60*1000) votRevisarAviso();
-});
+// Volver a la app (segundo plano, o atrás/adelante en iPhone) también es "abrirla".
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') votRevisarAviso(); });
+window.addEventListener('pageshow', () => votRevisarAviso());
 
 /* ---- Lista nominal (staff, con los candados en el Worker) ---- */
 async function votCargarNominal(btn){
@@ -3808,7 +3837,7 @@ $('#votCerrarOverlay')?.addEventListener('click', e => { if (e.target.id==='votC
    — carrera que se pierde casi siempre, dejando el campo vacío. Este literal nunca fallará.
    Si el service worker activo responde con una versión DISTINTA (ver mostrarVersionSW más
    abajo), la reemplaza — eso solo pasa si ESTE dispositivo aún no terminó de actualizar. */
-const APP_VERSION = 'v48';
+const APP_VERSION = 'v49';
 /* Se pinta en todos los .app-version: al final de Puertas (todos) y en Gestión (staff). */
 function pintarVersion(v){
   document.querySelectorAll('.app-version').forEach(el => el.textContent = 'Versión ' + v);
