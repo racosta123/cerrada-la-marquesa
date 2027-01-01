@@ -146,6 +146,7 @@ export default {
         case '/votaciones/crear':         out = await crearVotacion(req, env); break;
         case '/votaciones/cerrar':        out = await cerrarVotacion(req, env); break;
         case '/votaciones/votar':         out = await votarVotacion(req, env); break;
+        case '/votaciones/aplazar':       out = await aplazarVotacion(req, env); break;
         case '/votaciones/estado':        out = await estadoVotacion(req, env); break;
         case '/votaciones/participacion': out = await participacionVotacion(req, env); break;
         case '/votaciones/historial':     out = await historialVotaciones(req, env); break;
@@ -3908,6 +3909,11 @@ const UMBRAL_MIN = 5;   // mínimo de participantes para mostrar el marcador
 const BLOQUE = 5;       // los nombres se liberan solo en bloques completos de 5
 // Toda votación lleva esta opción al final. El id fijo es la marca: la app nunca la da por ganadora.
 const SIN_INTERES = { id: 'nointeresa', texto: 'No me interesa' };
+// "Ahora no" del aviso grande: veces que lo ha tocado cada usuario en ESTA votación. Subcolección
+// aparte (sin regla = cerrada a la app), no se borra al congelar y no guarda nada del voto.
+const APLAZOS_MAX = 3;
+const rutaAplazos = (votacionId, uid) => `votaciones/${votacionId}/aplazos/${uid}`;
+const vecesDe = doc => +(doc?.fields?.veces?.integerValue || 0);
 
 // Gestionar (crear/cerrar) = master ACTIVO, admin puro o jefe-admin ACTIVO. staff() no basta.
 function puedeGestionarVot(p) {
@@ -4323,6 +4329,28 @@ async function emitirVoto(req, env) {
   return json({ ok: true, ...value });
 }
 
+/* ---- POST /votaciones/aplazar — el jefe tocó "Ahora no" ----
+   `previos` = la cuenta que veía la app: solo suma si sigue siendo esa, así un doble toque (o un
+   reintento) cuenta una vez. El bloqueo al llegar al tope es solo de la app. */
+async function aplazarVotacion(req, env) {
+  const user = await requireAuth(req, env);
+  const perfil = await getPerfil(env, user.uid);
+  if (!esJefePerfil(perfil)) throw httpErr(403, 'Solo el jefe de una casa vota');
+  const { votacionId, previos } = await req.json();
+  if (!Number.isInteger(previos) || previos < 0) throw httpErr(400, 'Dato inválido');
+  const at = await saToken(env, 'https://www.googleapis.com/auth/datastore');
+  const ctrl = await getDoc(env, at, 'control/votaciones');
+  const activaId = ctrl?.fields?.activaId?.stringValue || null;
+  if (!activaId || activaId !== votacionId) throw httpErr(409, 'Esa votación ya no está en curso');
+  const ruta = rutaAplazos(activaId, user.uid);
+  const veces = await votGuardarSeguro(env, at, [ruta], ([doc]) => {
+    const n = vecesDe(doc);
+    if (n !== previos || n >= APLAZOS_MAX) return { value: n, writes: [] };
+    return { value: n + 1, writes: [{ update: { name: docName(env, ruta), fields: { veces: { integerValue: String(n + 1) } } }, currentDocument: sinCambios(doc) }] };
+  });
+  return json({ ok: true, veces });
+}
+
 /* ---- POST /votaciones/estado — cualquier vecino: marcador en vivo + si YO ya voté ---- */
 async function estadoVotacion(req, env) {
   const user = await requireAuth(req, env);
@@ -4345,6 +4373,7 @@ async function estadoVotacion(req, env) {
       id: vot.id, titulo: vot.titulo, descripcion: vot.descripcion, opciones: vot.opciones,
       estado: cerrada ? 'cerrada' : (congelado ? 'congelada' : 'abierta'),
       cierraAt: vot.cierraAt, congelaAt: vot.congelaAt,
+      cierraEnMs: Date.parse(vot.cierraAt) - ahora,   // con el reloj del servidor, no el del teléfono
       participaronCount: vot.participaronCount || 0, totalCasas: vot.totalCasasSnapshot || 0,
       umbralConteo: vot.umbralConteo || UMBRAL_MIN,
       conteo: vot.conteo || null,          // solo presente si participaronCount >= umbral
@@ -4368,6 +4397,14 @@ async function estadoVotacion(req, env) {
       avisar = !esCasaPrueba(pdoc ? readDoc(pdoc.fields) : null);
     }
     resp.yo = { esJefe: true, yaVotaste, miOpcionActual, puedeCambiar: yaVotaste && !congelado && !cerrada, avisar };
+    if (avisar) {
+      // Si la cuenta no se puede leer no se manda: la app nunca bloquea a nadie por una falla.
+      try {
+        const veces = vecesDe(await getDoc(env, at, rutaAplazos(activaId, user.uid)));
+        resp.yo.aplazos = veces;
+        resp.yo.obligatorio = veces >= APLAZOS_MAX;
+      } catch (e) { console.error('[aplazos] no se pudo leer:', e.message); }
+    }
   } else {
     resp.yo = { esJefe: false };   // admin puro / master / familiar no votan
   }

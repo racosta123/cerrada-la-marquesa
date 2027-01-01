@@ -286,6 +286,8 @@
   .overlay.open .sheet{transform:translateY(0)}
   .sheet h3{margin:4px 0 18px;font-size:18px;font-weight:600}
   .va-sheet{max-height:96dvh;min-height:80dvh;padding-top:28px}
+  .va-puertas{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px}
+  .va-puertas .door{padding:14px 10px;color:var(--text);text-align:center}
   .va-kicker{font-size:12px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;color:var(--gold-soft);margin-bottom:12px}
   .va-q{font-size:28px;font-weight:700;line-height:1.2;color:var(--text);margin-bottom:10px;overflow-wrap:anywhere}
   .va-d{font-size:15px;line-height:1.5;color:var(--muted);margin:0 0 12px;overflow-wrap:anywhere}
@@ -1088,7 +1090,8 @@
 <!-- ============ AVISO GRANDE: votación pendiente de tu casa ============ -->
 <div class="overlay" id="votAvisoOverlay">
   <div class="sheet va-sheet">
-    <div class="va-kicker">Votación abierta · tu casa no ha votado</div>
+    <div class="va-kicker" id="vaKicker">Votación abierta · tu casa no ha votado</div>
+    <div class="va-puertas hidden" id="vaPuertas"></div>
     <div class="va-q" id="vaTitulo"></div>
     <p class="va-d" id="vaDesc"></p>
     <span class="vchip abierta" id="vaCierre"></span>

@@ -230,6 +230,7 @@ function conLimite(promesa){
 
 function ponerSinConexion(si){
   sinConexion = si;
+  if (si) votAvisoCerrar();   // sin internet no se bloquea a nadie
   document.documentElement.classList.toggle('sin-conexion', si);
   $('#sinConexionBanner').classList.toggle('hidden', !si);
   if (si && !reintentoTimer) reintentoTimer = setInterval(reintentarConexion, REINTENTO_MS);
@@ -3629,20 +3630,41 @@ async function votEnviar(){
 }
 
 /* ---- Aviso grande: cada vez que se abre la app o se vuelve a ella, al jefe cuya casa no ha votado ----
-   El Worker decide (yo.avisar). Sale en cualquier módulo hasta que la casa vote o cierre la votación.
-   "Ahora no" lo quita solo esa vez, para no estorbar a quien viene a abrir una puerta. Nunca tapa otra
-   ventana: espera a que se cierre. */
+   El Worker decide (yo.avisar) y lleva la cuenta de "Ahora no" (3 por votación). Después el aviso es
+   obligatorio (yo.obligatorio): sin botón para cerrarlo y con la app bloqueada, salvo Peatones y
+   Salida. El bloqueo es solo de la app, y ante CUALQUIER falla (sin red, consulta o voto) se suelta:
+   la app se usa normal y el aviso vuelve en la siguiente apertura. Nunca tapa otra ventana. */
 let votAvisoSel = null;
 let votAvisoId = null;            // votación ya pintada en el aviso (null = ninguna)
 let votAvisoPidiendo = 0;         // hora de la consulta en curso: eventos juntos = una sola consulta
 let votAvisoTurno = 0;            // cambia al cerrar o enviar: una respuesta vieja ya no abre nada
 let votAvisoEnviando = false;
 let votAvisoPendiente = false;    // le toca salir cuando se cierre la otra ventana
+let votAvisoAplazos = null;       // "Ahora no" ya usados según el Worker (null = no se sabe)
+let votAvisoObligatorio = false;
+let votAvisoAplazando = null;     // "Ahora no" que se está anotando
+let votAvisoReloj = null, votAvisoEscucha = null;   // para soltar en cuanto la votación cierre
 const votOtraVentana = () => !!document.querySelector('.overlay.open:not(#votAvisoOverlay)');
+// Si el Worker no contesta, cuenta como falla (y una falla nunca bloquea).
+function votConLimite(promesa, ms){
+  return Promise.race([promesa, new Promise((_, rechazar) => setTimeout(() =>
+    rechazar(new Error('No pudimos confirmar si tu voto quedó registrado. Revisa la pantalla de Votación antes de volver a intentar')), ms))]);
+}
+// Quita la capa y el bloqueo, sin olvidar lo elegido.
+function votAvisoOcultar(){
+  closeSheet('#votAvisoOverlay');
+  $('#appView').inert = false;
+}
 function votAvisoCerrar(){
   votAvisoTurno++; votAvisoPidiendo = 0; votAvisoPendiente = false;
-  votAvisoSel = null; votAvisoId = null;
-  closeSheet('#votAvisoOverlay');
+  votAvisoSel = null; votAvisoId = null; votAvisoAplazos = null; votAvisoObligatorio = false;
+  clearTimeout(votAvisoReloj);
+  if (votAvisoEscucha){ votAvisoEscucha(); votAvisoEscucha = null; }
+  votAvisoOcultar();
+}
+function votAvisoAbrir(){
+  openSheet('#votAvisoOverlay');
+  $('#appView').inert = votAvisoObligatorio;   // ni toques ni teclado en lo que queda detrás
 }
 function votAvisoPintar(v){
   votAvisoId = v.id; votAvisoSel = null;
@@ -3651,30 +3673,59 @@ function votAvisoPintar(v){
   $('#vaCierre').textContent = 'Cierra ' + votFecha(v.cierraAt);
   $('#vaOpciones').innerHTML = v.opciones.map(o=>`<button class="vopt" data-op="${votEsc(o.id)}"><span class="dot"></span><span class="ot">${votEsc(o.texto)}</span></button>`).join('');
   $('#vaEnviar').disabled = true; $('#vaEnviar').textContent = 'Enviar mi voto';
+  if (votAvisoEscucha) votAvisoEscucha();
+  let primera = true;     // los cambios posteriores (cierre, voto desde otro teléfono) se revisan
+  votAvisoEscucha = db.collection('votaciones').doc(v.id).onSnapshot(() => {
+    if (primera){ primera = false; return; }
+    votRevisarAviso();
+  }, ()=>{});
 }
+function votAvisoModo(){
+  $('#vaKicker').textContent = votAvisoObligatorio ? 'Para seguir usando la app, emite tu voto' : 'Votación abierta · tu casa no ha votado';
+  $('#vaLuego').classList.toggle('hidden', votAvisoObligatorio);
+  $('#vaPuertas').classList.toggle('hidden', !votAvisoObligatorio);
+}
+// Excepción de seguridad del aviso obligatorio: salir siempre se puede, con la misma función de Puertas.
+DOORS.filter(d => d.id === 'peatones' || d.id === 'salida').forEach(d => {
+  const el = document.createElement('button');
+  el.type = 'button'; el.className = 'door'; el.dataset.puerta = d.id;
+  el.innerHTML = `<div class="pulse"></div><div class="dn">Abrir ${d.name}</div>`;
+  el.onclick = () => openDoor(d, el);
+  el.addEventListener('contextmenu', e => e.preventDefault());
+  $('#vaPuertas')?.appendChild(el);
+});
 async function votRevisarAviso(){
   if (!enPanel || !soyJefe() || votAvisoEnviando) return;
   if (Date.now() - votAvisoPidiendo < 10000) return;   // ya va una (si se quedó colgada, a los 10 s se permite otra)
   votAvisoPidiendo = Date.now();
   const turno = ++votAvisoTurno;
+  await votAvisoAplazando;                              // el "Ahora no" anterior debe contar ya
   let r = null;
-  try { r = await authedFetch('/votaciones/estado', {}); } catch(_){}   // sin red: se deja como está
+  try { r = await votConLimite(authedFetch('/votaciones/estado', {}), 10000); } catch(_){}
   if (turno !== votAvisoTurno) return;
   votAvisoPidiendo = 0;
-  if (!r || !enPanel) return;
+  if (!r){ if (votAvisoObligatorio) votAvisoCerrar(); return; }   // por una falla nadie queda bloqueado
+  if (!enPanel) return;
   if (!r.activa || !r.yo || !r.yo.avisar){ votAvisoCerrar(); return; }
-  if (votOtraVentana()){ votAvisoPendiente = true; return; }
   if (votAvisoId !== r.activa.id) votAvisoPintar(r.activa);   // si ya estaba, no se borra lo elegido
+  votAvisoAplazos = Number.isInteger(r.yo.aplazos) ? r.yo.aplazos : null;
+  votAvisoObligatorio = r.yo.obligatorio === true;
   $('#vaFijo').classList.toggle('hidden', r.activa.estado!=='congelada');
-  openSheet('#votAvisoOverlay');
+  votAvisoModo();
+  clearTimeout(votAvisoReloj);
+  if (r.activa.cierraEnMs > 0) votAvisoReloj = setTimeout(votRevisarAviso, Math.min(r.activa.cierraEnMs + 1000, 2e9));
+  if (votOtraVentana()){ votAvisoPendiente = true; votAvisoOcultar(); return; }
+  votAvisoAbrir();
 }
 /* Vigila las demás ventanas: si una se abre, el aviso se hace a un lado; al cerrarse, regresa. */
 const votVentanas = new MutationObserver(() => {
   const otra = votOtraVentana();
   if (otra && !votAvisoEnviando && $('#votAvisoOverlay').classList.contains('open')){
-    votAvisoPendiente = true; closeSheet('#votAvisoOverlay');
+    votAvisoPendiente = true; votAvisoOcultar();
   } else if (!otra && votAvisoPendiente){
-    votAvisoPendiente = false; votRevisarAviso();
+    votAvisoPendiente = false;
+    if (votAvisoObligatorio) votAvisoAbrir();   // sin hueco mientras contesta el Worker
+    votRevisarAviso();
   }
 });
 $$('.overlay').forEach(o => votVentanas.observe(o, { attributes:true, attributeFilter:['class'] }));
@@ -3689,14 +3740,20 @@ $('#vaEnviar')?.addEventListener('click', async () => {
   const btn = $('#vaEnviar'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
   votAvisoEnviando = true; votAvisoTurno++; votAvisoPidiendo = 0;
   try {
-    const r = await authedFetch('/votaciones/votar', { opcion: votAvisoSel });
+    const r = await votConLimite(authedFetch('/votaciones/votar', { opcion: votAvisoSel }), 20000);
     if (!r.yaVotaste) throw new Error('No pudimos confirmar si tu voto quedó registrado. Revisa la pantalla de Votación antes de volver a intentar');
     votAvisoCerrar(); toast('Voto registrado', 'ok');
   } catch(e){ votAvisoCerrar(); toast(votErr(e), 'bad'); }
   finally { votAvisoEnviando = false; }
   if (!$('#tab-votaciones').classList.contains('hidden')) votCargarActual();
 });
-$('#vaLuego')?.addEventListener('click', votAvisoCerrar);
+$('#vaLuego')?.addEventListener('click', () => {
+  if (votAvisoObligatorio) return;
+  const votacionId = votAvisoId, previos = votAvisoAplazos;
+  votAvisoCerrar();                  // un segundo toque ya no encuentra nada que anotar
+  if (votacionId && previos !== null)
+    votAvisoAplazando = votConLimite(authedFetch('/votaciones/aplazar', { votacionId, previos }), 10000).catch(()=>{});
+});
 // Volver a la app (segundo plano, o atrás/adelante en iPhone) también es "abrirla".
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') votRevisarAviso(); });
 window.addEventListener('pageshow', () => votRevisarAviso());
@@ -3837,7 +3894,7 @@ $('#votCerrarOverlay')?.addEventListener('click', e => { if (e.target.id==='votC
    — carrera que se pierde casi siempre, dejando el campo vacío. Este literal nunca fallará.
    Si el service worker activo responde con una versión DISTINTA (ver mostrarVersionSW más
    abajo), la reemplaza — eso solo pasa si ESTE dispositivo aún no terminó de actualizar. */
-const APP_VERSION = 'v49';
+const APP_VERSION = 'v50';
 /* Se pinta en todos los .app-version: al final de Puertas (todos) y en Gestión (staff). */
 function pintarVersion(v){
   document.querySelectorAll('.app-version').forEach(el => el.textContent = 'Versión ' + v);
