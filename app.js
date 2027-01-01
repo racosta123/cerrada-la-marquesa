@@ -318,6 +318,7 @@ function showLogin(){
   ponerSinConexion(false);
   perfilPendiente = false;
   enPanel = false;
+  votAvisoCerrar();
   $('#sinPerfilAun').classList.add('hidden');
   $('#tabbar').classList.remove('hidden');
   avisoPago = null; pintarAvisoPago();
@@ -357,6 +358,7 @@ function enterApp(){
   setupVoz();
   registerPush();
   refrescarAvisoPago(true);
+  votRevisarAviso();
 }
 
 /* Todos los PDF salen de pdf-marquesa.js (módulo único de estilo: encabezado con el logo, tarjetas,
@@ -3472,7 +3474,8 @@ function votErr(e){
   return m || 'Algo salió mal';
 }
 function votOpTexto(v, id){ const o=(v.opciones||[]).find(x=>x.id===id); return o?o.texto:''; }
-function votGanadora(v){ let best=null; for(const o of (v.opciones||[])){ const n=(v.conteo||{})[o.id]||0; if(!best||n>best.n) best={id:o.id,texto:o.texto,n}; } return best&&best.n>0?best:null; }
+const VOT_SIN_INTERES = 'nointeresa';   // "No me interesa": se puede votar, nunca gana
+function votGanadora(v){ let best=null; for(const o of (v.opciones||[])){ if(o.id===VOT_SIN_INTERES) continue; const n=(v.conteo||{})[o.id]||0; if(!best||n>best.n) best={id:o.id,texto:o.texto,n}; } return best&&best.n>0?best:null; }
 function votFecha(iso){ if(!iso) return ''; const d=new Date(iso); if(isNaN(d)) return ''; return d.toLocaleDateString('es-MX',{day:'numeric',month:'short'})+', '+d.toLocaleTimeString('es-MX',{hour:'numeric',minute:'2-digit'}); }
 function votFechaDia(iso){ if(!iso) return ''; const d=new Date(iso); if(isNaN(d)) return ''; return d.toLocaleDateString('es-MX',{day:'numeric',month:'long',year:'numeric'}); }
 function votBaja(v){ return v.totalCasas>0 && v.participaronCount < v.totalCasas/2; }
@@ -3585,10 +3588,10 @@ function votRenderMarcador(){
     return;
   }
   const total = Object.values(v.conteo).reduce((a,b)=>a+b,0);
-  const maxN = Math.max(0, ...Object.values(v.conteo));
+  const maxN = Math.max(0, ...Object.entries(v.conteo).filter(([id]) => id!==VOT_SIN_INTERES).map(([,n]) => n));
   const mine = (votData.yo && votData.yo.miOpcionActual) || null;
   const bars = (v.opciones||[]).map(o=>{
-    const n=v.conteo[o.id]||0, pct=total?Math.round(n*100/total):0, win=n>0&&n===maxN;
+    const n=v.conteo[o.id]||0, pct=total?Math.round(n*100/total):0, win=o.id!==VOT_SIN_INTERES&&n>0&&n===maxN;
     return `<div class="vbar ${win?'win':''}"><div class="top"><span>${votEsc(o.texto)}${mine===o.id?' ●':''}</span><span class="n">${n} · ${pct}%</span></div><div class="track"><div class="fill" style="width:${pct}%"></div></div></div>`;
   }).join('');
   el.innerHTML = `<div class="vbars">${bars}</div><p class="vnote" style="margin-top:10px">Han votado ${v.participaronCount||0} de ${v.totalCasas||0} casas.</p>`;
@@ -3623,6 +3626,51 @@ async function votEnviar(){
     votChanging=false; votSel=null; await votCargarActual();
   } catch(e){ toast(votErr(e), 'bad'); await votCargarActual(); }
 }
+
+/* ---- Aviso grande: al abrir la app, al jefe cuya casa todavía no vota ----
+   El Worker decide (yo.avisar). Se puede posponer con "Ahora no" para no estorbar a quien viene a
+   abrir una puerta; vuelve a salir la próxima vez que se abra la app. */
+let votAvisoSel = null;
+let votAvisoRevisado = 0;
+function votAvisoCerrar(){ closeSheet('#votAvisoOverlay'); votAvisoSel = null; }
+async function votRevisarAviso(){
+  if (!enPanel || !soyJefe()) return;
+  votAvisoRevisado = Date.now();
+  let r;
+  try { r = await authedFetch('/votaciones/estado', {}); } catch(_){ return; }   // sin red: no hay aviso
+  if (!enPanel || !r.activa || !r.yo || !r.yo.avisar){ votAvisoCerrar(); return; }
+  if (document.querySelector('.overlay.open')) return;   // no encima de otra hoja
+  const v = r.activa;
+  votAvisoSel = null;
+  $('#vaTitulo').textContent = v.titulo;
+  $('#vaDesc').textContent = v.descripcion || '';
+  $('#vaCierre').textContent = 'Cierra ' + votFecha(v.cierraAt);
+  $('#vaOpciones').innerHTML = v.opciones.map(o=>`<button class="vopt" data-op="${votEsc(o.id)}"><span class="dot"></span><span class="ot">${votEsc(o.texto)}</span></button>`).join('');
+  $('#vaFijo').classList.toggle('hidden', v.estado!=='congelada');
+  $('#vaEnviar').disabled = true; $('#vaEnviar').textContent = 'Enviar mi voto';
+  openSheet('#votAvisoOverlay');
+}
+$('#vaOpciones')?.addEventListener('click', e => {
+  const opt = e.target.closest('.vopt'); if (!opt) return;
+  votAvisoSel = opt.dataset.op;
+  $$('#vaOpciones .vopt').forEach(b => b.classList.toggle('sel', b===opt));
+  $('#vaEnviar').disabled = false;
+});
+$('#vaEnviar')?.addEventListener('click', async () => {
+  if (!votAvisoSel) return;
+  const btn = $('#vaEnviar'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
+  try {
+    const r = await authedFetch('/votaciones/votar', { opcion: votAvisoSel });
+    if (!r.yaVotaste) throw new Error('No pudimos confirmar si tu voto quedó registrado. Revisa la pantalla de Votación antes de volver a intentar');
+    votAvisoCerrar(); toast('Voto registrado', 'ok');
+  } catch(e){ votAvisoCerrar(); toast(votErr(e), 'bad'); }
+  if (!$('#tab-votaciones').classList.contains('hidden')) votCargarActual();
+});
+$('#vaLuego')?.addEventListener('click', votAvisoCerrar);
+document.addEventListener('visibilitychange', () => {
+  // En el celular, volver a la app también es "abrirla".
+  if (document.visibilityState === 'visible' && Date.now() - votAvisoRevisado > 5*60*1000) votRevisarAviso();
+});
 
 /* ---- Lista nominal (staff, con los candados en el Worker) ---- */
 async function votCargarNominal(btn){
@@ -3760,7 +3808,7 @@ $('#votCerrarOverlay')?.addEventListener('click', e => { if (e.target.id==='votC
    — carrera que se pierde casi siempre, dejando el campo vacío. Este literal nunca fallará.
    Si el service worker activo responde con una versión DISTINTA (ver mostrarVersionSW más
    abajo), la reemplaza — eso solo pasa si ESTE dispositivo aún no terminó de actualizar. */
-const APP_VERSION = 'v47';
+const APP_VERSION = 'v48';
 /* Se pinta en todos los .app-version: al final de Puertas (todos) y en Gestión (staff). */
 function pintarVersion(v){
   document.querySelectorAll('.app-version').forEach(el => el.textContent = 'Versión ' + v);

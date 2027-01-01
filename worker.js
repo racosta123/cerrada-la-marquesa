@@ -3906,6 +3906,8 @@ let JWKS_CACHE = { keys:null, exp:0 };
 const HORA_MS = 3600 * 1000;
 const UMBRAL_MIN = 5;   // mínimo de participantes para mostrar el marcador
 const BLOQUE = 5;       // los nombres se liberan solo en bloques completos de 5
+// Toda votación lleva esta opción al final. El id fijo es la marca: la app nunca la da por ganadora.
+const SIN_INTERES = { id: 'nointeresa', texto: 'No me interesa' };
 
 // Gestionar (crear/cerrar) = master ACTIVO, admin puro o jefe-admin ACTIVO. staff() no basta.
 function puedeGestionarVot(p) {
@@ -4080,7 +4082,8 @@ async function crearVotacion(req, env) {
   const titulo = String(body.titulo || '').trim();
   const descripcion = String(body.descripcion || '').trim();
   if (titulo.length < 3) throw httpErr(400, 'El título es muy corto');
-  const textos = Array.isArray(body.opciones) ? body.opciones.map(s => String(s || '').trim()).filter(Boolean) : [];
+  const textos = Array.isArray(body.opciones) ? body.opciones.map(s => String(s || '').trim())
+    .filter(s => s && s.replace(/\s+/g, ' ').toLowerCase() !== SIN_INTERES.texto.toLowerCase()) : [];   // se agrega abajo, sin duplicar
   if (textos.length < 2 || textos.length > 10) throw httpErr(400, 'Se requieren entre 2 y 10 opciones');
   const cierra = Date.parse(body.cierraAt);
   if (!Number.isFinite(cierra)) throw httpErr(400, 'Fecha de cierre inválida');
@@ -4089,7 +4092,7 @@ async function crearVotacion(req, env) {
   if (cierra - ahora <= 24 * HORA_MS) throw httpErr(400, 'El cierre debe ser a más de 24h en el futuro (para la ventana de congelamiento)');
   const congela = cierra - 24 * HORA_MS;
   const umbral = Math.max(UMBRAL_MIN, +body.umbralConteo || UMBRAL_MIN);
-  const opciones = textos.map((t, i) => ({ id: `op${i + 1}`, texto: t }));
+  const opciones = [...textos.map((t, i) => ({ id: `op${i + 1}`, texto: t })), SIN_INTERES];
 
   const at = await saToken(env, 'https://www.googleapis.com/auth/datastore');
   const totalCasas = await contarCasasActivas(env, at);
@@ -4358,7 +4361,13 @@ async function estadoVotacion(req, env) {
       const voto = await getDoc(env, at, `votaciones/${activaId}/_privado/voto__${casaKey}`);
       miOpcionActual = voto?.fields?.opcionActual?.stringValue || null;
     }
-    resp.yo = { esJefe: true, yaVotaste, miOpcionActual, puedeCambiar: yaVotaste && !congelado && !cerrada };
+    // avisar = mostrar el aviso grande: la casa puede votar (mismos requisitos que /votar) y no ha votado.
+    let avisar = !yaVotaste && !cerrada && !perfil.suspendido && (perfil.estado || 'activo') === 'activo';
+    if (avisar && perfil.personaId) {
+      const pdoc = await getDoc(env, at, `personas/${perfil.personaId}`);
+      avisar = !esCasaPrueba(pdoc ? readDoc(pdoc.fields) : null);
+    }
+    resp.yo = { esJefe: true, yaVotaste, miOpcionActual, puedeCambiar: yaVotaste && !congelado && !cerrada, avisar };
   } else {
     resp.yo = { esJefe: false };   // admin puro / master / familiar no votan
   }

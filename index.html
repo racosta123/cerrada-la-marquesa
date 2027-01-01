@@ -285,6 +285,10 @@
   }
   .overlay.open .sheet{transform:translateY(0)}
   .sheet h3{margin:4px 0 18px;font-size:18px;font-weight:600}
+  .va-sheet{max-height:96dvh;min-height:80dvh;padding-top:28px}
+  .va-kicker{font-size:12px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;color:var(--gold-soft);margin-bottom:12px}
+  .va-q{font-size:28px;font-weight:700;line-height:1.2;color:var(--text);margin-bottom:10px;overflow-wrap:anywhere}
+  .va-d{font-size:15px;line-height:1.5;color:var(--muted);margin:0 0 12px;overflow-wrap:anywhere}
   .recibo-datos{background:var(--surface-2);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:16px;font-size:14px;line-height:1.7}
   .recibo-datos b{color:var(--gold, #f5c518)}
   .mov-folio{font-size:11px;color:var(--muted-2);letter-spacing:.4px}
@@ -1062,6 +1066,7 @@
     <div id="vcOpciones"></div>
     <button class="btn-ghost" id="vcAddOpt" style="width:100%;margin:0 0 16px">+ Agregar opción</button>
     <div class="field"><label>Cierre (fecha y hora)</label><input id="vcCierre" type="datetime-local"></div>
+    <p class="vnote" style="margin:0 0 14px 2px">Al final se agrega sola la opción <b>No me interesa</b>; nunca gana.</p>
     <p class="vnote" style="margin:0 0 14px 2px">El cierre debe ser al menos mañana. El último día antes del cierre, los votos quedan fijos y ya no se pueden cambiar.</p>
     <button class="btn-primary" id="vcGuardar">Abrir votación</button>
     <div id="vcErr" class="err"></div>
@@ -1077,6 +1082,21 @@
     <button class="btn-primary" id="vcerrarConfirm" style="background:linear-gradient(145deg,#b91c1c,#7f1d1d);color:#fff">Sí, cerrar y archivar</button>
     <button class="btn-ghost" id="vcerrarCancel" style="width:100%;margin-top:10px">Cancelar</button>
     <div id="vcerrarErr" class="err"></div>
+  </div>
+</div>
+
+<!-- ============ AVISO GRANDE: votación pendiente de tu casa ============ -->
+<div class="overlay" id="votAvisoOverlay">
+  <div class="sheet va-sheet">
+    <div class="va-kicker">Votación abierta · tu casa no ha votado</div>
+    <div class="va-q" id="vaTitulo"></div>
+    <p class="va-d" id="vaDesc"></p>
+    <span class="vchip abierta" id="vaCierre"></span>
+    <div class="vopts" id="vaOpciones"></div>
+    <p class="vnote hidden" id="vaFijo" style="margin:0 0 12px 2px">Una vez enviado, ya no podrás cambiar tu voto.</p>
+    <button class="btn-primary" id="vaEnviar" disabled>Enviar mi voto</button>
+    <p class="vnote" style="margin:12px 2px 0">Al cerrar la votación se muestra la lista completa de quienes votaron.</p>
+    <button class="btn-ghost" id="vaLuego" style="width:100%;margin-top:10px">Ahora no</button>
   </div>
 </div>
 
